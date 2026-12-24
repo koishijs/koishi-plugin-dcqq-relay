@@ -323,7 +323,7 @@ export async function apply(ctx: Context, config: Config) {
     if (dcMsg.interaction) {
       msg.children = [segment.text(`${dcMsg.interaction.user.global_name} 使用了 /${dcMsg.interaction.name}\n`), ...msg.children]
     } else {
-      msg.children.push(segment.text("(edited)"));
+      msg.children.push(segment.text("\n(edited)"));
     }
     const [forwardId] = await forwardBot.sendMessage(forwardChannel, msg);
     if (data) {
@@ -391,9 +391,11 @@ export async function apply(ctx: Context, config: Config) {
     const forwardBot = session.bot;
     if (session.author.id === session.bot.selfId) return;
     let result: segment = <message />;
+    let name = `${prefix}${relation.showQQId ? `[QQ:${session.userId}] ` : ''}${session.username}`
+    if (name.trim().length === 0) name = `[QQ:${session.userId}] Empty Name (padded by relay)`
     result.children.push(
       <author
-        name={`${prefix}${relation.showQQId ? `[QQ:${session.userId}] ` : ''}${session.username}`}
+        name={name}
         avatar={session.author.avatar}
       />
     );
