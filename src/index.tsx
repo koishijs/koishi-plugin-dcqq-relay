@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import { Bot, Context, Session, segment, Schema, Universal } from "koishi";
+import { Discord } from "@koishijs/plugin-adapter-discord";
 import type { DiscordBot } from "@koishijs/plugin-adapter-discord";
 import type { GuildMember, Role, snowflake } from "@satorijs/adapter-discord/lib/types";
 import { get } from "qface";
@@ -25,6 +27,7 @@ export interface RelayTable {
   forwardChannel: string;
   forwardId: string;
   deleted: number;
+  discordContentHash?: string;
 }
 
 declare module "koishi" {
@@ -51,6 +54,17 @@ export const Config: Schema<Config> = Schema.object({
 
 export const inject = ["database"] as const;
 
+function getDiscordContentHash(message: Discord.Message) {
+  if (message.author.bot || message.webhook_id || message.interaction) return;
+
+  // Discord may populate or suppress previews without editing the message itself.
+  return createHash("sha256").update(JSON.stringify([
+    message.content,
+    message.attachments.map(({ id, filename }) => [id, filename]),
+    message.sticker_items?.map(({ id }) => id) ?? [],
+  ])).digest("hex");
+}
+
 export async function apply(ctx: Context, config: Config) {
   const logger = ctx.logger('relay')
   ctx.model.extend("dcqq_relay",
@@ -59,7 +73,8 @@ export async function apply(ctx: Context, config: Config) {
       dcId: "string",
       forwardChannel: "string",
       forwardId: "string",
-      deleted: "integer"
+      deleted: "integer",
+      discordContentHash: { type: "string", nullable: true },
     },
     {
       autoInc: true,
@@ -204,31 +219,31 @@ export async function apply(ctx: Context, config: Config) {
       }
     }
   });
-  const adaptDiscordMessage = async (session: Session, downloadAsset: boolean, reverseName: boolean = false, prefix: string = '') => {
+  const adaptDiscordMessage = async (session: Session, msg: Discord.Message, downloadAsset: boolean, reverseName: boolean = false, prefix: string = '', message = session.event.message) => {
     const dcBot = session.bot as unknown as DiscordBot
-    const msg = await dcBot.internal.getChannelMessage(session.channelId!, session.messageId!);
     let roles: Role[] = [];
     let members: Record<snowflake, GuildMember> = {};
 
     let result: segment = <message></message>;
-    if (session.quote) {
+    let elements = message?.elements;
+    if (message?.quote) {
       // 来自其它频道/服务器的转发消息误触发
-      if (session.quote.channel?.id === session.channelId) {
+      if (message.quote.channel?.id === session.channelId) {
         let quote = await ctx.database.get("dcqq_relay", {
-          dcId: [session.quote.id!],
+          dcId: [message.quote.id!],
         });
         if (quote.length) {
           result.children.push(segment.quote(quote[0].forwardId));
         }
       } else {
-        session.elements = [segment.text("🔁")]
+        elements = [segment.text("🔁")]
       }
     }
 
     let username = prefix + (msg.author.global_name ? `${session.event.member?.nick ?? msg.author.global_name} (@${msg.author.username})` : `@${msg.author.username}`)
 
     // @ts-ignore
-    let tmp: segment[] = await segment.transformAsync(session.elements, {
+    let tmp: segment[] = await segment.transformAsync(elements, {
       face: (attrs) => (
         <img src={`https://cdn.discordapp.com/emojis/${attrs.id}`} />
       ),
@@ -293,8 +308,9 @@ export async function apply(ctx: Context, config: Config) {
     (v) => v.discordChannel === session.channelId || v.forwardPlatform + ':' + v.forwardChannel === session.cid
   ) as RelayRelation;
 
-  validCtx.platform("discord").on("message-updated", async (session) => {
+  const relayDiscordUpdate = async (session: Session) => {
     if (isRecoveryRelation(getRelation(session))) return
+    if (dcDeletedList.includes(session.messageId!)) return;
     const dcBot = session.bot as unknown as DiscordBot;
     const dcMsg = await dcBot.internal.getChannelMessage(session.channelId!, session.messageId!)
     if (dcMsg.application_id === dcBot.selfId) return // avatar refreshed
@@ -305,9 +321,30 @@ export async function apply(ctx: Context, config: Config) {
       deleted: [0],
     });
     if (!data && !dcMsg.interaction) return;
+
+    const discordContentHash = getDiscordContentHash(dcMsg);
+    if (discordContentHash && data) {
+      if (data.discordContentHash === discordContentHash) return;
+
+      // Older mappings have no content hash. A partial gateway event can still
+      // tell us when Discord supplied no changes to the parts we relay as edits.
+      const event = session.discord;
+      if (!data.discordContentHash && event?.t === "MESSAGE_UPDATE" && event.d.content === undefined
+        && event.d.attachments === undefined && event.d.sticker_items === undefined) return;
+    }
+
     const { forwardChannel, forwardPlatform, downloadAsset, reverseName } = getRelation(session)
     let c = await ctx.database.getChannel(forwardPlatform, forwardChannel, ['assignee'])
     const forwardBot = ctx.bots[`${forwardPlatform}:${c.assignee}`]
+    const message = await Discord.decodeMessage(dcBot, dcMsg, {});
+    const msg = await adaptDiscordMessage(session, dcMsg, downloadAsset, reverseName, '', message);
+    if (dcMsg.interaction) {
+      msg.children.unshift(segment.text(`${dcMsg.interaction.user.global_name} 使用了 /${dcMsg.interaction.name}\n`));
+    } else {
+      msg.children.push(segment.text("\n(edited)"));
+    }
+    if (dcDeletedList.includes(session.messageId!)) return;
+
     if (data) {
       try {
         await deleteBySelf(forwardBot, data.forwardChannel, data.forwardId);
@@ -315,19 +352,13 @@ export async function apply(ctx: Context, config: Config) {
         logger.error("delete forward message failed, dc channel id %s, message id %s, forward channel %s, forward message id %s", session.channelId, session.messageId, data.forwardChannel, data.forwardId)
         logger.error(e)
       }
-    } else {
-      // interaction waiting
     }
 
-    const msg = await adaptDiscordMessage(session, downloadAsset, reverseName);
-    if (dcMsg.interaction) {
-      msg.children = [segment.text(`${dcMsg.interaction.user.global_name} 使用了 /${dcMsg.interaction.name}\n`), ...msg.children]
-    } else {
-      msg.children.push(segment.text("\n(edited)"));
-    }
     const [forwardId] = await forwardBot.sendMessage(forwardChannel, msg);
+    if (!forwardId) return;
     if (data) {
       data.forwardId = forwardId;
+      if (discordContentHash) data.discordContentHash = discordContentHash;
       await ctx.database.upsert("dcqq_relay", [data]);
     } else {
       await ctx.database.create("dcqq_relay", {
@@ -343,6 +374,21 @@ export async function apply(ctx: Context, config: Config) {
         logger.error(e)
       }
     }
+  };
+
+  const discordUpdates = new Map<string, Promise<void>>();
+  validCtx.platform("discord").on("message-updated", async (session) => {
+    const messageId = session.messageId!;
+    const previous = discordUpdates.get(messageId);
+    const pending = previous
+      ? previous.catch(() => {}).then(() => relayDiscordUpdate(session))
+      : relayDiscordUpdate(session);
+    discordUpdates.set(messageId, pending);
+    try {
+      await pending;
+    } finally {
+      if (discordUpdates.get(messageId) === pending) discordUpdates.delete(messageId);
+    }
   });
 
   validCtx.platform("discord").middleware(async (session) => {
@@ -357,16 +403,13 @@ export async function apply(ctx: Context, config: Config) {
     const relation = getRelation(session);
     // const forwardBot = session.app.bots.find((v) => v.platform !== "discord");
     const dcBot = session.bot as unknown as DiscordBot;
+    const dcMsg = await dcBot.internal.getChannelMessage(session.channelId!, session.messageId!);
 
-    if (!session.elements!.length) {
-      // call command?
-      let remote = await dcBot.internal.getChannelMessage(session.channelId!, session.messageId!)
-      if (remote.interaction) {
-        return;
-      }
-    }
+    if (!session.elements!.length && dcMsg.interaction) return;
 
-    const msg = await adaptDiscordMessage(session, relation.downloadAsset, relation.reverseName, prefix);
+    const msg = await adaptDiscordMessage(session, dcMsg, relation.downloadAsset, relation.reverseName, prefix);
+    const event = session.discord;
+    const discordContentHash = getDiscordContentHash(event?.t === "MESSAGE_CREATE" ? event.d : dcMsg);
     let sent = await ctx.broadcast([relation.forwardPlatform + ':' + relation.forwardChannel], msg)
     // let sent = await forwardBot.sendMessage(relation.forwardChannel, msg);
     for (const sentId of sent.filter((v) => v)) {
@@ -374,6 +417,7 @@ export async function apply(ctx: Context, config: Config) {
         forwardChannel: relation.forwardChannel,
         forwardId: sentId,
         dcId: session.messageId,
+        ...(discordContentHash && { discordContentHash }),
       });
     }
   };
